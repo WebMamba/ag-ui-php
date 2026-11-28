@@ -6,6 +6,7 @@ namespace AgUi\Bundle\Tests\App\Component;
 
 use AgUi\Bundle\Attribute\AgentIgnore;
 use AgUi\Bundle\Attribute\AsAgentComponent;
+use Psr\Log\LoggerInterface;
 use Symfony\UX\TwigComponent\Attribute\AsTwigComponent;
 
 #[AsTwigComponent('Map', template: 'components/Map.html.twig')]
@@ -22,4 +23,10 @@ final class Map
 
     #[AgentIgnore]
     public ?\DateTimeInterface $renderedAt = null;
+
+    /** A service the component needs: the model must not be asked for it. */
+    public function __construct(
+        private readonly LoggerInterface $logger,
+    ) {
+    }
 }

@@ -98,6 +98,17 @@ final class AgUiBundleTest extends WebTestCase
         self::assertStringContainsString('render_map', $tools);
     }
 
+    public function testAnArgumentTheComponentDoesNotTakeIsLeftOut(): void
+    {
+        $client = self::createClient();
+        ScriptedPlatform::$rounds = [[new ToolCallComplete([new ToolCall('c2', 'render_map', ['place' => 'Papeete', 'logger' => [], 'renderedAt' => ['date' => 'now']])])], [new TextDelta('There.')]];
+
+        $events = $this->post($client, ['threadId' => 't1', 'runId' => 'r1', 'messages' => [['id' => 'u1', 'role' => 'user', 'content' => 'Show Papeete']]]);
+
+        self::assertSame([], array_filter($events, static fn (array $event): bool => 'RUN_ERROR' === $event['type']), 'Neither a service nor an ignored property is denormalized from what the model sent.');
+        self::assertStringContainsString('Papeete', self::first($events, 'ACTIVITY_SNAPSHOT')['content']['html']);
+    }
+
     public function testTheComponentsToolExposesItsPublicPropertiesButNotTheIgnoredOnes(): void
     {
         self::bootKernel();

@@ -53,8 +53,14 @@ final readonly class AgentComponentToolbox implements ToolboxInterface
     {
         $component = $this->components[$toolCall->getName()] ?? throw new \LogicException(\sprintf('"%s" is not an agent component.', $toolCall->getName()));
 
+        // The model may send what the tool does not take: a service, an ignored property.
+        $parameters = $component['parameters']['properties'] ?? [];
+
         $props = [];
         foreach ($toolCall->getArguments() as $name => $value) {
+            if (!\is_array($parameters) || !\array_key_exists($name, $parameters)) {
+                continue;
+            }
             $type = $this->types?->getType($component['class'], $name);
             $props[$name] = null !== $type ? $this->denormalize($value, $type) : $value;
         }

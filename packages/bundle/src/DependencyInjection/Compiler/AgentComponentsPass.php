@@ -63,12 +63,16 @@ final class AgentComponentsPass implements CompilerPassInterface
      */
     private static function parameters(Factory $factory, string $class): ?array
     {
-        $ignored = [];
+        // Only its public properties are props the model can give: Symfony AI's factory
+        // also describes the services promoted in the constructor, which it must not.
+        $props = [];
         $optional = [];
         foreach ((new \ReflectionClass($class))->getProperties(\ReflectionProperty::IS_PUBLIC) as $property) {
             if ([] !== $property->getAttributes(AgentIgnore::class)) {
-                $ignored[] = $property->getName();
-            } elseif ($property->hasDefaultValue()) {
+                continue;
+            }
+            $props[] = $property->getName();
+            if ($property->hasDefaultValue()) {
                 // The component falls back to its default: the model may leave it out.
                 $optional[] = $property->getName();
             }
@@ -84,10 +88,8 @@ final class AgentComponentsPass implements CompilerPassInterface
             return null;
         }
 
-        foreach ($ignored as $name) {
-            unset($schema['properties'][$name]);
-        }
-        $schema['required'] = array_values(array_diff($schema['required'], $ignored, $optional));
+        $schema['properties'] = array_intersect_key($schema['properties'], array_flip($props));
+        $schema['required'] = array_values(array_diff(array_intersect($schema['required'], $props), $optional));
 
         return [] === $schema['properties'] ? null : $schema;
     }
