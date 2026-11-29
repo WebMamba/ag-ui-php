@@ -1,18 +1,18 @@
 // @vitest-environment jsdom
 import { Application } from '@hotwired/stimulus';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import ActivitiesController from '../src/activities_controller.js';
-import ClientController from '../src/client_controller.js';
+import { AgUiClient } from '../src/client.js';
+import { agUiController } from '../src/client_controller.js';
 import { fakeServer } from './sse.js';
 
 let application;
 
 async function mount(html, ...runs) {
     const server = fakeServer(...runs);
-    vi.stubGlobal('fetch', server.fetch);
     document.body.innerHTML = html;
     application = Application.start();
-    application.register('ag-ui', ClientController);
+    application.register('ag-ui', agUiController(new AgUiClient({ endpoint: '/agent', fetch: server.fetch })));
     application.register('ag-ui-activities', ActivitiesController);
     await tick();
     return server;
@@ -29,7 +29,7 @@ async function chat(text) {
 }
 
 const page = (inside = '') => `
-    <div data-controller="ag-ui" data-ag-ui-endpoint-value="/agent">
+    <div data-controller="ag-ui">
         <div id="messages">${inside}</div>
         <div id="activities" data-controller="ag-ui-activities"></div>
         <form data-action="submit->ag-ui#send"><textarea data-ag-ui-target="input"></textarea></form>
@@ -48,7 +48,6 @@ const mooring = (html, content = {}) => ({
 
 afterEach(() => {
     application?.stop();
-    vi.unstubAllGlobals();
     document.body.innerHTML = '';
 });
 

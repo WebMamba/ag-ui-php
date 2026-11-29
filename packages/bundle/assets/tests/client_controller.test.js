@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { Application, Controller } from '@hotwired/stimulus';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import ClientController from '../src/client_controller.js';
+import { afterEach, describe, expect, it } from 'vitest';
+import { AgUiClient } from '../src/client.js';
+import { agUiController } from '../src/client_controller.js';
 import { fakeServer, hangingServer } from './sse.js';
 
 const TEXT = [
@@ -11,13 +12,14 @@ const TEXT = [
 ];
 
 let application;
+let client;
 
-/** Mounts the page with a real Stimulus application; the server is the only fake. */
+/** Mounts the page with a real Stimulus application and the application's client; the server is the only fake. */
 async function mount(html, server, controllers = {}) {
-    vi.stubGlobal('fetch', server.fetch);
+    client = new AgUiClient({ endpoint: '/agent', fetch: server.fetch });
     document.body.innerHTML = html;
     application = Application.start();
-    application.register('ag-ui', ClientController);
+    application.register('ag-ui', agUiController(client));
     for (const [name, controller] of Object.entries(controllers)) application.register(name, controller);
     await tick();
 }
@@ -28,7 +30,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const next = (name) => new Promise((resolve) => document.addEventListener(name, ({ detail }) => resolve(detail), { once: true }));
 
 const CHAT = `
-    <div data-controller="ag-ui" data-ag-ui-endpoint-value="/agent">
+    <div data-controller="ag-ui">
         <form data-action="submit->ag-ui#send">
             <textarea data-ag-ui-target="input"></textarea>
         </form>
@@ -41,7 +43,6 @@ const submit = (text) => {
 
 afterEach(() => {
     application?.stop();
-    vi.unstubAllGlobals();
     document.body.innerHTML = '';
 });
 
@@ -56,17 +57,6 @@ describe('the ag-ui controller', () => {
 
         expect(server.requests[0]).toMatchObject({ url: '/agent', input: { messages: [{ role: 'user', content: 'Weather in Papeete?' }] } });
         expect(document.querySelector('textarea').value).toBe('');
-    });
-
-    it('runs the thread its threadId value names, when the page gives one', async () => {
-        const server = fakeServer(TEXT);
-        await mount(CHAT.replace('data-ag-ui-endpoint-value="/agent"', 'data-ag-ui-endpoint-value="/agent" data-ag-ui-thread-id-value="passage-42"'), server);
-        const finished = next('ag-ui:run-finished');
-
-        submit('Weather in Papeete?');
-        await finished;
-
-        expect(server.requests[0].input.threadId).toBe('passage-42');
     });
 
     it('dispatches every event of the stream as an ag-ui: DOM event', async () => {
@@ -132,18 +122,16 @@ describe('once a run is over', () => {
     });
 });
 
-describe('frontend tools declared in JavaScript', () => {
-    it('hands its client over on connect, to register them', async () => {
+describe('frontend tools registered on the client', () => {
+    it('are offered and run, whatever the page declares', async () => {
         const server = fakeServer([
             { type: 'RUN_STARTED', threadId: 't1', runId: 'r1' },
             { type: 'TOOL_CALL_START', toolCallId: 'c1', toolCallName: 'get_boat_position', parentMessageId: 'm1' },
             { type: 'TOOL_CALL_END', toolCallId: 'c1' },
             { type: 'RUN_FINISHED', threadId: 't1', runId: 'r1' },
         ], TEXT);
-        document.addEventListener('ag-ui:connect', ({ detail: { client } }) => {
-            client.registerTool('get_boat_position', { description: "The boat's position." }, () => ({ latitude: -17.5 }));
-        }, { once: true });
         await mount(CHAT, server);
+        client.registerTool('get_boat_position', { description: "The boat's position." }, () => ({ latitude: -17.5 }));
         const answered = next('ag-ui:text-message-content');
 
         submit('Where are we?');
@@ -164,7 +152,7 @@ describe('frontend tools declared by an element', () => {
     ];
 
     const page = (map) => `
-        <div data-controller="ag-ui" data-ag-ui-endpoint-value="/agent">
+        <div data-controller="ag-ui">
             <form data-action="submit->ag-ui#send"><textarea data-ag-ui-target="input"></textarea></form>
             ${map}
         </div>`;
@@ -288,17 +276,112 @@ describe('the actions', () => {
         expect(document.querySelector('[data-controller="ag-ui"]').hasAttribute('aria-busy')).toBe(false);
     });
 
-    it('stops the run when its element leaves the page', async () => {
-        const server = hangingServer({ type: 'RUN_STARTED', threadId: 't1', runId: 'r1' });
+    it('no longer dispatches the events once its element leaves the page', async () => {
+        const server = fakeServer(TEXT);
         await mount(CHAT, server);
+        const element = document.querySelector('[data-controller="ag-ui"]');
+        const dispatched = [];
+        element.addEventListener('ag-ui:run-started', () => dispatched.push('run-started'));
+
+        element.remove();
+        await tick();
+        await client.send('Weather in Papeete?');
+
+        expect(server.requests).toHaveLength(1);
+        expect(dispatched).toEqual([]);
+    });
+
+});
+
+describe('what the page tells the client', () => {
+    const PAGE = `${CHAT}<div id="chart"></div>`;
+    const fromTheChart = (name, detail) => document.querySelector('#chart').dispatchEvent(new CustomEvent(name, { detail, bubbles: true }));
+
+    it('sends the message of an ag-ui:send dispatched anywhere on the page', async () => {
+        const server = fakeServer(TEXT);
+        await mount(PAGE, server);
+        const finished = next('ag-ui:run-finished');
+
+        fromTheChart('ag-ui:send', { message: 'I removed Fakarava from the plan.' });
+        await finished;
+
+        expect(server.requests[0].input.messages).toEqual([expect.objectContaining({ role: 'user', content: 'I removed Fakarava from the plan.' })]);
+    });
+
+    it('sets the state of an ag-ui:set-state', async () => {
+        const server = fakeServer(TEXT);
+        await mount(PAGE, server);
+        const finished = next('ag-ui:run-finished');
+
+        fromTheChart('ag-ui:set-state', { state: { waypoints: ['Fakarava'] } });
+        submit('Is it safe?');
+        await finished;
+
+        expect(server.requests[0].input.state).toEqual({ waypoints: ['Fakarava'] });
+    });
+
+    it('answers the interrupt of an ag-ui:resume', async () => {
+        const server = fakeServer([
+            { type: 'RUN_STARTED', threadId: 't1', runId: 'r1' },
+            { type: 'RUN_FINISHED', threadId: 't1', runId: 'r1', outcome: { type: 'interrupt', interrupts: [{ id: 'i1', reason: 'approval' }] } },
+        ], TEXT);
+        await mount(PAGE, server);
+        const interrupted = next('ag-ui:run-finished');
+        submit('Reserve at Atuona');
+        await interrupted;
+        await tick();
+        const resumed = next('ag-ui:text-message-content');
+
+        fromTheChart('ag-ui:resume', { interruptId: 'i1', payload: { approved: true } });
+        await resumed;
+
+        expect(server.requests[1].input.resume).toEqual([{ interruptId: 'i1', status: 'resolved', payload: { approved: true } }]);
+    });
+
+    it('stops the run on an ag-ui:stop', async () => {
+        const server = hangingServer({ type: 'RUN_STARTED', threadId: 't1', runId: 'r1' });
+        await mount(PAGE, server);
         const started = next('ag-ui:run-started');
         submit('How long to Nuku Hiva?');
         await started;
-        const stopped = new Promise((resolve) => document.querySelector('[data-controller="ag-ui"]')
-            .addEventListener('ag-ui:messages-changed', resolve, { once: true }));
+        const idle = next('ag-ui:idle');
+
+        fromTheChart('ag-ui:stop');
+
+        await expect(idle).resolves.toEqual({});
+    });
+
+    it('no longer reaches it once nothing of the page is attached', async () => {
+        const server = fakeServer(TEXT);
+        await mount(PAGE, server);
 
         document.querySelector('[data-controller="ag-ui"]').remove();
+        await tick();
+        fromTheChart('ag-ui:send', { message: 'Anyone?' });
+        await tick();
 
-        await expect(stopped).resolves.toBeDefined();
+        expect(server.requests).toHaveLength(0);
+    });
+});
+
+describe('a client attached to several parts of the page', () => {
+    it('dispatches its events in each of them', async () => {
+        await mount(`${CHAT}<div id="chart" data-controller="ag-ui"></div>`, fakeServer(TEXT));
+        const inTheChart = new Promise((resolve) => document.querySelector('#chart').addEventListener('ag-ui:text-message-content', ({ detail }) => resolve(detail), { once: true }));
+
+        submit('Weather in Papeete?');
+
+        expect(await inTheChart).toMatchObject({ delta: 'Fair winds.' });
+    });
+
+    it('listens to the page once, however many parts are attached', async () => {
+        const server = fakeServer(TEXT);
+        await mount(`${CHAT}<div id="chart" data-controller="ag-ui"></div>`, server);
+        const idle = next('ag-ui:idle');
+
+        document.querySelector('#chart').dispatchEvent(new CustomEvent('ag-ui:send', { detail: { message: 'Once' }, bubbles: true }));
+        await idle;
+
+        expect(server.requests).toHaveLength(1);
     });
 });

@@ -138,17 +138,19 @@ _Avoid_: render tool, UI tool
 **Client**:
 The bundle's JavaScript AG-UI client (`AgUiClient`): it sends each run agent input,
 reads the event stream, keeps the thread's messages and shared state, and runs the
-frontend tool and resume loop. It renders nothing.
+frontend tool and resume loop. The application creates it once and subscribes to it with
+one method per event (`onTextMessageContent()`). It renders nothing.
 _Avoid_: agent (in the browser), SDK, chat controller
 
 **Client controller**:
-The `ag-ui` Stimulus controller: it creates a client for its element and re-dispatches
-every client event as a DOM event, so the application reacts with plain `data-action`s.
+The `ag-ui` Stimulus controller, made for the application's client with
+`agUiController(client)`: it attaches the client to its element, and turns forms and
+buttons into calls to it.
 _Avoid_: chat controller, agent controller
 
 **DOM event**:
-The `ag-ui:`-prefixed browser event the client controller dispatches for an event of the
-stream (`ag-ui:tool-call-start`), for a `CUSTOM` event by name (`ag-ui:custom:<name>`),
+The `ag-ui:`-prefixed browser event the client dispatches on each element it is attached
+to, for an event of the stream (`ag-ui:tool-call-start`), for a `CUSTOM` event by name (`ag-ui:custom:<name>`),
 or for a change the client derived (`ag-ui:state-changed`).
 _Avoid_: Stimulus event, hook, callback
 
@@ -168,8 +170,9 @@ _Avoid_: placeholder, container, outlet
 - An **agent component** is a **tool** whose result is always an **activity**.
 - A **tool result mapping** adds events after any tool result; **activities**,
   **interrupts** and **state class** changes need none.
-- A **client controller** owns one **client**, which runs one **thread**; every **event**
-  of its **runs** becomes a **DOM event**.
+- A page has one **client**, which runs one **thread**; every **event** of its **runs**
+  becomes a **DOM event** on each element it is attached to, a **client controller**'s
+  element among them.
 - A **frontend tool** is registered on the **client** in JavaScript, or declared by an
   element of the page and offered only while that element is there.
 - An **agent component**'s **activity** is put in its **activity slot** by the

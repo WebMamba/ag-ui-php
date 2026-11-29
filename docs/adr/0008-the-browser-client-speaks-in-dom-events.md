@@ -52,3 +52,5 @@ The controller adds what only a page needs: `aria-busy` while the agent runs, th
 and `ag-ui:idle` once it is over. The client hands what it emits to an `onEmit`
 callback, which is how the controller relays it: the client stays an `EventTarget`
 any code can listen to without the DOM.
+
+The application now creates the client and attaches it to the page: see ADR 0010.

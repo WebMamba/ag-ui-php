@@ -13,11 +13,18 @@ const EVENT_TYPES = new Set([
 const PATCH_OPS = new Set(['add', 'remove', 'replace', 'move', 'copy', 'test']);
 
 /**
+ * @template T
+ * @typedef {(event: T) => void} Handler
+ */
+
+/**
  * The AG-UI client: sends each run agent input, reads the event stream, keeps the
- * thread's messages and shared state. It renders nothing (ADR 0008).
+ * thread's messages and shared state. It renders nothing (ADR 0008), and touches the DOM
+ * only through `attach()` (ADR 0010).
  *
- * Emits `event` for every event delivered to the application (chunks arrive expanded),
- * and `warning` for material it dropped.
+ * Every event delivered to the application (chunks arrive expanded) has its own method to
+ * subscribe to it, `onTextMessageContent(handler)`…, which returns the function that
+ * unsubscribes. Handlers receive the event itself.
  */
 export class AgUiClient extends EventTarget {
     /**
@@ -25,24 +32,29 @@ export class AgUiClient extends EventTarget {
      * @param {string}   options.endpoint  the AG-UI endpoint's URL
      * @param {string}   [options.threadId]
      * @param {Function} [options.fetch]
-     * @param {Function} [options.tools]   frontend tools declared elsewhere (the page), read
-     *                                     before each run: () => [{ name, description?, parameters?, handler }]
-     * @param {Function} [options.onEmit]  also called with everything the client emits,
-     *                                     (name, detail) => void: to relay it elsewhere, such as the DOM
      */
-    constructor({ endpoint, threadId = crypto.randomUUID(), fetch = globalThis.fetch.bind(globalThis), tools = () => [], onEmit = () => {} }) {
+    constructor({ endpoint, threadId = crypto.randomUUID(), fetch = globalThis.fetch.bind(globalThis) }) {
         super();
-        this.onEmit = onEmit;
         this.endpoint = endpoint;
         this.threadId = threadId;
         this.fetch = fetch;
-        this.declaredTools = tools;
         this.registeredTools = new Map();
+        this.toolProviders = new Set();
+        this.relays = new Set();
+        this.listened = new Map();
         this.messages = [];
         this.state = {};
         this.interrupts = [];
         this.resumes = [];
+        this.turns = 0;
     }
+
+    /** Whether the agent is working on a message or a resume. */
+    get busy() {
+        return this.turns > 0;
+    }
+
+    // — Talking to the agent —
 
     /** A frontend tool: offered in every run, and run here when the agent calls it. */
     registerTool(name, { description, parameters } = {}, handler) {
@@ -55,35 +67,226 @@ export class AgUiClient extends EventTarget {
         this.emit('state-changed', { state: this.state });
     }
 
+    /** Sends the user's message, and runs the agent until it is done. What fails is emitted as `error`. */
     async send(content) {
-        if (this.interrupts.length > 0) {
-            throw new Error('The agent is waiting for an answer to its interrupts: resume them first.');
-        }
-        this.messages.push({ id: crypto.randomUUID(), role: 'user', content });
-        await this.run();
+        await this.turn(async () => {
+            if (this.interrupts.length > 0) {
+                throw new Error('The agent is waiting for an answer to its interrupts: resume them first.');
+            }
+            const message = { id: crypto.randomUUID(), role: 'user', content };
+            this.messages.push(message);
+            this.emit('user-message', { message });
+            await this.run();
+        });
     }
 
     /**
-     * Answers one interrupt; once all of them are answered, the run resumes.
+     * Answers one interrupt; once all of them are answered, the run resumes. What fails
+     * is emitted as `error`.
      *
      * @param {string} interruptId
      * @param {{ status?: 'resolved'|'cancelled', payload?: *, metadata?: object }} [answer]
      */
     async resume(interruptId, { status = 'resolved', ...answer } = {}) {
-        if (!this.interrupts.some((interrupt) => interrupt.id === interruptId)) {
-            throw new Error(`The agent is not waiting on the interrupt "${interruptId}".`);
-        }
+        await this.turn(async () => {
+            if (!this.interrupts.some((interrupt) => interrupt.id === interruptId)) {
+                throw new Error(`The agent is not waiting on the interrupt "${interruptId}".`);
+            }
 
-        this.interrupts = this.interrupts.filter((interrupt) => interrupt.id !== interruptId);
-        this.resumes.push({ interruptId, status, ...answer });
+            this.interrupts = this.interrupts.filter((interrupt) => interrupt.id !== interruptId);
+            this.resumes.push({ interruptId, status, ...answer });
 
-        if (this.interrupts.length === 0) await this.run();
+            if (this.interrupts.length === 0) await this.run();
+        });
     }
 
     /** Stops the run in progress; what already arrived is kept. */
     stop() {
         this.abort?.abort();
     }
+
+    /** `busy` when the agent starts working, then `error` if it failed, and `idle` once it is done. */
+    async turn(work) {
+        if (this.turns++ === 0) this.emit('busy', {});
+        try {
+            await work();
+        } catch (error) {
+            this.emit('error', { message: error?.message ?? String(error), error });
+        } finally {
+            if (--this.turns === 0) this.emit('idle', {});
+        }
+    }
+
+    // — What happens: one method per event, each returning the function that unsubscribes —
+
+    /** Every event of the stream, whatever its type. @param {Handler<{ type: string }>} handler */
+    onEvent(handler) { return this.subscribe('event', handler); }
+
+    /** @param {Handler<{ threadId: string, runId: string }>} handler */
+    onRunStarted(handler) { return this.subscribe('run-started', handler); }
+    /** @param {Handler<{ threadId: string, runId: string, result?: *, outcome?: { type: string, interrupts?: object[] } }>} handler */
+    onRunFinished(handler) { return this.subscribe('run-finished', handler); }
+    /** @param {Handler<{ message: string, code?: string }>} handler */
+    onRunError(handler) { return this.subscribe('run-error', handler); }
+    /** @param {Handler<{ stepName: string }>} handler */
+    onStepStarted(handler) { return this.subscribe('step-started', handler); }
+    /** @param {Handler<{ stepName: string }>} handler */
+    onStepFinished(handler) { return this.subscribe('step-finished', handler); }
+
+    /** @param {Handler<{ messageId: string, role: string }>} handler */
+    onTextMessageStart(handler) { return this.subscribe('text-message-start', handler); }
+    /** @param {Handler<{ messageId: string, delta: string }>} handler */
+    onTextMessageContent(handler) { return this.subscribe('text-message-content', handler); }
+    /** @param {Handler<{ messageId: string }>} handler */
+    onTextMessageEnd(handler) { return this.subscribe('text-message-end', handler); }
+
+    /** @param {Handler<{ messageId: string }>} handler */
+    onReasoningStart(handler) { return this.subscribe('reasoning-start', handler); }
+    /** @param {Handler<{ messageId: string, role: string }>} handler */
+    onReasoningMessageStart(handler) { return this.subscribe('reasoning-message-start', handler); }
+    /** @param {Handler<{ messageId: string, delta: string }>} handler */
+    onReasoningMessageContent(handler) { return this.subscribe('reasoning-message-content', handler); }
+    /** @param {Handler<{ messageId: string }>} handler */
+    onReasoningMessageEnd(handler) { return this.subscribe('reasoning-message-end', handler); }
+    /** @param {Handler<{ messageId: string }>} handler */
+    onReasoningEnd(handler) { return this.subscribe('reasoning-end', handler); }
+    /** @param {Handler<{ subtype: string, entityId: string, encryptedValue: string }>} handler */
+    onReasoningEncryptedValue(handler) { return this.subscribe('reasoning-encrypted-value', handler); }
+
+    /** @param {Handler<{ toolCallId: string, toolCallName: string, parentMessageId?: string }>} handler */
+    onToolCallStart(handler) { return this.subscribe('tool-call-start', handler); }
+    /** @param {Handler<{ toolCallId: string, delta: string }>} handler */
+    onToolCallArgs(handler) { return this.subscribe('tool-call-args', handler); }
+    /** @param {Handler<{ toolCallId: string }>} handler */
+    onToolCallEnd(handler) { return this.subscribe('tool-call-end', handler); }
+    /** @param {Handler<{ messageId: string, toolCallId: string, content: string }>} handler */
+    onToolCallResult(handler) { return this.subscribe('tool-call-result', handler); }
+
+    /** @param {Handler<{ snapshot: * }>} handler */
+    onStateSnapshot(handler) { return this.subscribe('state-snapshot', handler); }
+    /** @param {Handler<{ delta: object[] }>} handler */
+    onStateDelta(handler) { return this.subscribe('state-delta', handler); }
+    /** The whole state, after a snapshot, a delta or `setState()`. @param {Handler<{ state: * }>} handler */
+    onStateChanged(handler) { return this.subscribe('state-changed', handler); }
+
+    /** @param {Handler<{ messages: object[] }>} handler */
+    onMessagesSnapshot(handler) { return this.subscribe('messages-snapshot', handler); }
+    /** The thread's messages, once a run changed them. @param {Handler<{ messages: object[] }>} handler */
+    onMessagesChanged(handler) { return this.subscribe('messages-changed', handler); }
+
+    /** @param {Handler<{ messageId: string, activityType: string, content: object, replace?: boolean }>} handler */
+    onActivitySnapshot(handler) { return this.subscribe('activity-snapshot', handler); }
+    /** @param {Handler<{ messageId: string, activityType: string, patch: object[] }>} handler */
+    onActivityDelta(handler) { return this.subscribe('activity-delta', handler); }
+    /** The whole activity, after a snapshot or a delta. @param {Handler<{ messageId: string, activityType: string, content: object }>} handler */
+    onActivityChanged(handler) { return this.subscribe('activity-changed', handler); }
+
+    /** @param {Handler<{ event: *, source?: string }>} handler */
+    onRaw(handler) { return this.subscribe('raw', handler); }
+    /** @param {Handler<object>} handler */
+    onSubagentStarted(handler) { return this.subscribe('subagent-started', handler); }
+    /** @param {Handler<object>} handler */
+    onSubagentFinished(handler) { return this.subscribe('subagent-finished', handler); }
+    /** @param {Handler<object>} handler */
+    onSubagentError(handler) { return this.subscribe('subagent-error', handler); }
+
+    /**
+     * Every `CUSTOM` event, or, given an object, the ones its keys name, each to its handler:
+     * `onCustom({ theme_change: …, 'turbo_agent.locale': … })`. Unsubscribes them all at once.
+     *
+     * @param {Handler<{ name: string, value: * }>|Object<string, Handler<{ name: string, value: * }>>} handlers
+     */
+    onCustom(handlers) {
+        if (typeof handlers === 'function') return this.subscribe('custom', handlers);
+
+        const offs = Object.entries(handlers).map(([name, handler]) => this.subscribe(`custom:${name}`, handler));
+        return () => offs.forEach((off) => off());
+    }
+
+    /** The user's message, the moment it is sent. @param {Handler<{ message: { id: string, role: 'user', content: string } }>} handler */
+    onUserMessage(handler) { return this.subscribe('user-message', handler); }
+    /** The agent started working on a message or a resume. @param {Handler<{}>} handler */
+    onBusy(handler) { return this.subscribe('busy', handler); }
+    /** The agent is done: it answered, failed, was stopped, or waits on an interrupt. @param {Handler<{}>} handler */
+    onIdle(handler) { return this.subscribe('idle', handler); }
+    /** A message or a resume failed. @param {Handler<{ message: string, error: * }>} handler */
+    onError(handler) { return this.subscribe('error', handler); }
+    /** Material the client dropped. @param {Handler<{ message: string }>} handler */
+    onWarning(handler) { return this.subscribe('warning', handler); }
+
+    subscribe(name, handler) {
+        const listener = ({ detail }) => handler(detail);
+        this.addEventListener(name, listener);
+        return () => this.removeEventListener(name, listener);
+    }
+
+    // — The page —
+
+    /**
+     * Plugs the client into a part of the page, until the returned function is called:
+     * everything it emits is dispatched on the element as an `ag-ui:` DOM event, the
+     * frontend tools declared inside it (`data-ag-ui-tool`) are offered, `aria-busy` is
+     * set on it while the agent works, and `ag-ui:send`, `ag-ui:resume`, `ag-ui:set-state`
+     * and `ag-ui:stop` dispatched anywhere in its document reach the client.
+     *
+     * @param {HTMLElement} element
+     * @returns {() => void}
+     */
+    attach(element) {
+        const markBusy = () => element.setAttribute('aria-busy', 'true');
+        const markIdle = () => element.removeAttribute('aria-busy');
+        if (this.busy) markBusy();
+
+        const offs = [
+            this.relay((name, detail) => element.dispatchEvent(new CustomEvent(`ag-ui:${name}`, { detail, bubbles: true, cancelable: true }))),
+            this.provideTools(() => declaredTools(element)),
+            this.onBusy(markBusy),
+            this.onIdle(markIdle),
+            this.listen(element.ownerDocument),
+        ];
+
+        return () => {
+            offs.forEach((off) => off());
+            markIdle();
+        };
+    }
+
+    /** Hands everything the client emits to `relay(name, detail)`, until the returned function is called. */
+    relay(relay) {
+        this.relays.add(relay);
+        return () => this.relays.delete(relay);
+    }
+
+    /** Frontend tools read before each run, until the returned function is called: () => [{ name, description?, parameters?, handler }] */
+    provideTools(provider) {
+        this.toolProviders.add(provider);
+        return () => this.toolProviders.delete(provider);
+    }
+
+    /** The events a page sends the client, listened to on the document while an element of it is attached. */
+    listen(document) {
+        let listened = this.listened.get(document);
+        if (!listened) {
+            const listeners = {
+                'ag-ui:send': ({ detail }) => this.send(detail.message),
+                'ag-ui:resume': ({ detail: { interruptId, ...answer } }) => this.resume(interruptId, answer),
+                'ag-ui:set-state': ({ detail }) => this.setState(detail.state),
+                'ag-ui:stop': () => this.stop(),
+            };
+            for (const [name, listener] of Object.entries(listeners)) document.addEventListener(name, listener);
+            listened = { count: 0, listeners };
+            this.listened.set(document, listened);
+        }
+        listened.count++;
+
+        return () => {
+            if (--listened.count > 0) return;
+            for (const [name, listener] of Object.entries(listened.listeners)) document.removeEventListener(name, listener);
+            this.listened.delete(document);
+        };
+    }
+
+    // — Running —
 
     /** Runs the agent until it is done, answering its frontend tool calls along the way. */
     async run() {
@@ -114,9 +317,11 @@ export class AgUiClient extends EventTarget {
 
     tools() {
         const tools = new Map(this.registeredTools);
-        for (const tool of this.declaredTools()) {
-            if (tools.has(tool.name)) throw new Error(`Two frontend tools are named "${tool.name}".`);
-            tools.set(tool.name, tool);
+        for (const provider of this.toolProviders) {
+            for (const tool of provider()) {
+                if (tools.has(tool.name)) throw new Error(`Two frontend tools are named "${tool.name}".`);
+                tools.set(tool.name, tool);
+            }
         }
         return tools;
     }
@@ -158,15 +363,12 @@ export class AgUiClient extends EventTarget {
         }
 
         const calls = [];
-        this.addEventListener('tool-call-start', collect);
-        function collect({ detail }) {
-            calls.push(detail.toolCallId);
-        }
+        const off = this.onToolCallStart(({ toolCallId }) => calls.push(toolCallId));
 
         try {
             await this.consume(response.body);
         } finally {
-            this.removeEventListener('tool-call-start', collect);
+            off();
             this.emit('messages-changed', { messages: this.messages });
         }
 
@@ -201,7 +403,7 @@ export class AgUiClient extends EventTarget {
 
     emit(name, detail) {
         this.dispatchEvent(new CustomEvent(name, { detail }));
-        this.onEmit(name, detail);
+        for (const relay of this.relays) relay(name, detail);
     }
 
     apply(event) {
@@ -343,6 +545,34 @@ export class AgUiClient extends EventTarget {
     warn(message) {
         this.emit('warning', { message });
     }
+}
+
+/**
+ * The frontend tools declared by elements inside `element` (`data-ag-ui-tool`): a call
+ * dispatches `ag-ui:tool-call:<name>` on the declaring element, answered with `detail.respond()`.
+ */
+function declaredTools(element) {
+    return Array.from(element.querySelectorAll('[data-ag-ui-tool]'), (declaring) => {
+        const { agUiTool: name, agUiToolDescription: description, agUiToolParameters: parameters } = declaring.dataset;
+
+        return {
+            name,
+            description,
+            parameters: parameters === undefined ? undefined : JSON.parse(parameters),
+            handler: (args) => {
+                let answer = null;
+                declaring.dispatchEvent(new CustomEvent(`ag-ui:tool-call:${name}`, {
+                    bubbles: true,
+                    cancelable: true,
+                    detail: { args, respond: (result) => { answer = { result }; } },
+                }));
+                if (answer === null) {
+                    throw new Error(`Nothing on the page answered the frontend tool "${name}".`);
+                }
+                return answer.result;
+            },
+        };
+    });
 }
 
 /** Metadata merges key by key, last write winning, without recursing. */

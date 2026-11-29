@@ -1,10 +1,10 @@
 {
     "name": "@webmamba/ag-ui-bundle",
-    "description": "AG-UI client for Symfony: one DOM event per AG-UI event.",
+    "description": "AG-UI client for Symfony: one object for the agent, attached to the page as DOM events.",
     "license": "MIT",
     "private": true,
     "type": "module",
-    "main": "src/client.js",
+    "main": "src/index.js",
     "scripts": {
         "test": "vitest run"
     },
@@ -21,13 +21,6 @@
     },
     "symfony": {
         "controllers": {
-            "client": {
-                "main": "src/client_controller.js",
-                "name": "ag-ui",
-                "webpackMode": "eager",
-                "fetch": "eager",
-                "enabled": true
-            },
             "activities": {
                 "main": "src/activities_controller.js",
                 "name": "ag-ui-activities",
