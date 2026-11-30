@@ -71,6 +71,8 @@ final readonly class AgentComponentToolbox implements ToolboxInterface
     /**
      * The model sends JSON; a component's props may be objects, lists of objects or
      * enums — as they would be when a template renders it.
+     *
+     * @param Type<mixed> $type
      */
     private function denormalize(mixed $value, Type $type): mixed
     {

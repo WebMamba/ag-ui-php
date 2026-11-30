@@ -9,4 +9,5 @@ CHANGELOG
  * Sign interrupt ids with `kernel.secret`
  * Add `#[AsAgentContext]`, to state what the server knows to the agents
  * Add `#[AsAgentComponent]`, which exposes a Twig component as a tool rendering it as an activity
- * Add the browser client: `AgUiClient`, and the `ag-ui` and `ag-ui-activities` Stimulus controllers
+ * Add the browser client: `AgUiClient`, with one `on…()` method per event and `attach()` to plug it into the page,
+   the `ag-ui` Stimulus controller the application registers with `agUiController(client)`, and `ag-ui-activities`

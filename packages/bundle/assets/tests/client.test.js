@@ -55,14 +55,15 @@ describe('the events it emits', () => {
         expect(received[1][1]).toMatchObject({ toolCallId: 'c1', toolCallName: 'weather' });
     });
 
-    it('also hands everything it emits to onEmit, for whoever relays it elsewhere', async () => {
+    it('also hands everything it emits to its relays, for whoever passes it on elsewhere', async () => {
         const server = fakeServer([
             { type: 'RUN_STARTED', threadId: 't1', runId: 'r1' },
             { type: 'STATE_SNAPSHOT', snapshot: { waypoints: [] } },
             { type: 'RUN_FINISHED', threadId: 't1', runId: 'r1' },
         ]);
         const relayed = [];
-        const client = new AgUiClient({ endpoint: '/agent', fetch: server.fetch, onEmit: (name) => relayed.push(name) });
+        const client = new AgUiClient({ endpoint: '/agent', fetch: server.fetch });
+        client.relay((name) => relayed.push(name));
 
         await client.run();
 
@@ -214,7 +215,8 @@ describe('frontend tools', () => {
     it('also offers the tools its provider declares, read before each run', async () => {
         const server = fakeServer(callingTheTool('get_visible_area'), answering);
         const declared = [{ name: 'get_visible_area', description: 'The area shown on the map.', handler: () => ({ zoom: 9 }) }];
-        const client = new AgUiClient({ endpoint: '/agent', fetch: server.fetch, tools: () => declared });
+        const client = new AgUiClient({ endpoint: '/agent', fetch: server.fetch });
+        client.provideTools(() => declared);
 
         await client.send('What do I see?');
 
@@ -223,11 +225,8 @@ describe('frontend tools', () => {
     });
 
     it('refuses two tools with the same name', async () => {
-        const client = new AgUiClient({
-            endpoint: '/agent',
-            fetch: fakeServer([]).fetch,
-            tools: () => [{ name: 'get_boat_position', handler: () => ({}) }],
-        });
+        const client = new AgUiClient({ endpoint: '/agent', fetch: fakeServer([]).fetch });
+        client.provideTools(() => [{ name: 'get_boat_position', handler: () => ({}) }]);
         client.registerTool('get_boat_position', position, () => ({}));
 
         await expect(client.run()).rejects.toThrow('get_boat_position');
@@ -288,8 +287,12 @@ describe('interrupts', () => {
 
     it('refuses a resume for an interrupt it is not waiting on', async () => {
         const client = new AgUiClient({ endpoint: '/agent', fetch: fakeServer().fetch });
+        const errors = [];
+        client.onError(({ message }) => errors.push(message));
 
-        await expect(client.resume('i9')).rejects.toThrow('i9');
+        await client.resume('i9');
+
+        expect(errors).toEqual([expect.stringContaining('i9')]);
     });
 
     it('refuses a new message while interrupts wait for an answer', async () => {
@@ -297,7 +300,12 @@ describe('interrupts', () => {
         const client = new AgUiClient({ endpoint: '/agent', fetch: server.fetch });
         await client.send('Reserve at Atuona');
 
-        await expect(client.send('Never mind')).rejects.toThrow('interrupt');
+        const errors = [];
+        client.onError(({ message }) => errors.push(message));
+
+        await client.send('Never mind');
+
+        expect(errors).toEqual([expect.stringContaining('interrupt')]);
         expect(server.requests).toHaveLength(1);
     });
 });
@@ -323,10 +331,15 @@ describe('stopping', () => {
         expect(changed).toEqual([2]);
     });
 
-    it('rejects when the server answers with an error status', async () => {
+    it('reports what failed when the server answers with an error status, instead of rejecting', async () => {
         const client = new AgUiClient({ endpoint: '/agent', fetch: async () => new Response('Boom', { status: 500 }) });
+        const received = [];
+        client.onError(({ message }) => received.push(['error', message]));
+        client.onIdle(() => received.push(['idle']));
 
-        await expect(client.send('Hello')).rejects.toThrow('500');
+        await expect(client.send('Hello')).resolves.toBeUndefined();
+
+        expect(received).toEqual([['error', expect.stringContaining('500')], ['idle']]);
     });
 });
 

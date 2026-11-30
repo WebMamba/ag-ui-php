@@ -176,12 +176,12 @@ final class AgUiBundleTest extends WebTestCase
         self::assertResponseStatusCodeSame(422);
     }
 
-    public function testTheStimulusControllersAreServedByAssetMapper(): void
+    public function testTheBrowserClientIsServedByAssetMapper(): void
     {
         $assets = self::getContainer()->get('asset_mapper');
         \assert($assets instanceof \Symfony\Component\AssetMapper\AssetMapperInterface);
 
-        foreach (['client_controller.js', 'activities_controller.js', 'client.js'] as $file) {
+        foreach (['index.js', 'client_controller.js', 'activities_controller.js', 'client.js'] as $file) {
             self::assertNotNull($assets->getAsset('@webmamba/ag-ui-bundle/'.$file), $file);
         }
     }

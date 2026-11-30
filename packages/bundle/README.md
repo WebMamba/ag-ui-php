@@ -150,13 +150,68 @@ nor change its arguments. `resume()` checks authorization as `__invoke()` would.
 
 ### In the browser
 
-The bundle ships Stimulus controllers for AssetMapper. The `ag-ui` controller is the
-AG-UI client: every event of the stream is dispatched as an `ag-ui:*` DOM event, which
-your controllers listen to; `ag-ui-activities` shows the agent components.
+The bundle ships the AG-UI client for AssetMapper. `AgUiClient` holds the whole
+protocol: create it once, in a module of yours, and import it wherever you need it.
+
+```php
+// importmap.php
+'@webmamba/ag-ui-bundle' => ['path' => '@webmamba/ag-ui-bundle/index.js'],
+```
+
+```js
+// assets/agent.js
+import { AgUiClient } from '@webmamba/ag-ui-bundle';
+
+export const agent = new AgUiClient({
+    endpoint: document.querySelector('meta[name="ag-ui-endpoint"]').content,
+});
+
+agent.registerTool('get_position', { description: "The user's position." }, () => locate());
+```
+
+Every event has its own method, which returns the function that unsubscribes:
+
+```js
+import { agent } from '../agent.js';
+
+export default class extends Controller {
+    connect() {
+        this.offs = [
+            agent.onTextMessageContent(({ messageId, delta }) => this.append(messageId, delta)),
+            agent.onStateChanged(({ state }) => this.refresh(state)),
+            agent.onCustom({ theme_change: ({ value }) => this.theme(value) }),
+        ];
+    }
+
+    disconnect() {
+        this.offs.forEach((off) => off());
+    }
+}
+```
+
+* **Events**: `on<EventType>()` for each event of the stream (`onToolCallStart`),
+  `onCustom()` for every `CUSTOM` event or for those an object names,
+  `onStateChanged()`, `onMessagesChanged()` and `onActivityChanged()` for the whole
+  state, messages and activity once changed, and `onEvent()` for all of them.
+* **The conversation**: `send()`, `resume()`, `setState()`, `stop()`; `onUserMessage()`
+  once a message is sent, `onBusy()` and `onIdle()` around the agent's work, `onError()`
+  for what failed — `send()` and `resume()` do not reject. `agent.messages`,
+  `agent.state`, `agent.interrupts` and `agent.busy` say where the conversation stands.
+
+For the page, register the `ag-ui` Stimulus controller with your client: it attaches the
+client to its element (`client.attach(element)`) and turns forms and buttons into calls.
+`ag-ui-activities` shows the agent components.
+
+```js
+// assets/stimulus_bootstrap.js
+import { agUiController } from '@webmamba/ag-ui-bundle';
+import { agent } from './agent.js';
+
+app.register('ag-ui', agUiController(agent));
+```
 
 ```twig
-<div {{ stimulus_controller('ag-ui', {endpoint: path('agent')}) }}
-     data-action="ag-ui:text-message-content->chat#append ag-ui:state-changed->chat#refresh">
+<div data-controller="ag-ui">
     <form data-action="submit->ag-ui#send">
         <textarea data-ag-ui-target="input"></textarea>
     </form>
@@ -164,20 +219,21 @@ your controllers listen to; `ag-ui-activities` shows the agent components.
 </div>
 ```
 
-* **Events**: `ag-ui:<event-type>` for each event (`ag-ui:tool-call-start`),
-  `ag-ui:custom:<name>` for a `CUSTOM` event, `ag-ui:state-changed` and
-  `ag-ui:activity-changed`, and `ag-ui:connect`, `ag-ui:error`, `ag-ui:idle`. The
-  element has `aria-busy` while the agent runs.
+* **DOM events**: on an attached element, `ag-ui:<event-type>` for each event
+  (`ag-ui:tool-call-start`), `ag-ui:custom:<name>` for a `CUSTOM` event,
+  `ag-ui:state-changed`, `ag-ui:activity-changed`, `ag-ui:user-message`, `ag-ui:busy`,
+  `ag-ui:error` and `ag-ui:idle`. The element has `aria-busy` while the agent works.
+* **Talking to the client from the page**: dispatch `ag-ui:send` (`{ message }`),
+  `ag-ui:resume` (`{ interruptId, status?, payload? }`), `ag-ui:set-state` (`{ state }`)
+  or `ag-ui:stop` anywhere in the document; or use the actions `ag-ui#send`,
+  `ag-ui#resume`, `ag-ui#setState` (the event's detail is the state) and `ag-ui#stop`.
 * **Answering an interrupt**: in the component the interrupt shows, a button with
   `data-action="ag-ui#resume"`; its other params are the payload
   (`data-ag-ui-approved-param="true"`).
 * **Frontend tools**: an element with `data-ag-ui-tool="pick_date"`,
-  `data-ag-ui-tool-description` and `data-ag-ui-tool-parameters` (a JSON Schema) is a
-  tool the browser runs, offered while the element is on the page; answer its
-  `ag-ui:tool-call:pick_date` event with `event.detail.respond(result)`. Or register
-  one with `client.registerTool()` on `ag-ui:connect`.
-* **Shared state from the page**: dispatch an event with the new state as its detail,
-  to `ag-ui#setState`.
+  `data-ag-ui-tool-description` and `data-ag-ui-tool-parameters` (a JSON Schema), inside
+  an attached element, is a tool the browser runs, offered while it is on the page;
+  answer its `ag-ui:tool-call:pick_date` event with `event.detail.respond(result)`.
 
 Resources
 ---------
