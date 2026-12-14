@@ -1,0 +1,88 @@
+name: Release
+
+# Every pull request merged into main is released: the next version is tagged on its
+# merge commit, and the split pushes the tag to the packages' repositories, where
+# Packagist reads it. The three packages share one version (self.version).
+#
+# A patch by default; the label `release:minor` for a feature or a breaking change
+# (0.x), `release:none` for a change no package ships (CI, docs). The first release
+# is v0.1.0. A release can also be started by hand.
+
+on:
+    pull_request_target:
+        types: [closed]
+        branches: [main]
+    workflow_dispatch:
+        inputs:
+            bump:
+                description: The part of the version to increment
+                type: choice
+                options: [patch, minor]
+                default: patch
+
+permissions:
+    contents: write
+
+# Two merges in a row are released one after the other, each from the tags before it.
+concurrency:
+    group: release
+    cancel-in-progress: false
+
+jobs:
+    tag:
+        name: Tag the next version
+        if: >-
+            github.event_name == 'workflow_dispatch'
+            || (github.event.pull_request.merged && !contains(github.event.pull_request.labels.*.name, 'release:none'))
+        runs-on: ubuntu-latest
+        outputs:
+            tag: ${{ steps.next.outputs.tag }}
+        steps:
+            # The base branch only: no code of the pull request runs here.
+            - uses: actions/checkout@v4
+              with:
+                  ref: main
+                  fetch-depth: 0
+
+            - name: Compute the next version
+              id: next
+              env:
+                  BUMP: ${{ github.event_name == 'workflow_dispatch' && inputs.bump || (contains(github.event.pull_request.labels.*.name, 'release:minor') && 'minor' || 'patch') }}
+              run: |
+                  latest=$(git tag --list 'v*' --sort=-v:refname | head -n 1)
+                  if [ -z "$latest" ]; then
+                      next=v0.1.0
+                  else
+                      IFS=. read -r major minor patch <<< "${latest#v}"
+                      if [ "$BUMP" = minor ]; then
+                          next="v$major.$((minor + 1)).0"
+                      else
+                          next="v$major.$minor.$((patch + 1))"
+                      fi
+                  fi
+                  echo "Releasing $next (after ${latest:-nothing}, $BUMP)."
+                  echo "tag=$next" >> "$GITHUB_OUTPUT"
+
+            - name: Publish the release
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  TAG: ${{ steps.next.outputs.tag }}
+                  TARGET: ${{ github.event.pull_request.merge_commit_sha || github.sha }}
+                  TITLE: ${{ github.event.pull_request.title }}
+                  NUMBER: ${{ github.event.pull_request.number }}
+              run: |
+                  if [ -n "$NUMBER" ]; then
+                      gh release create "$TAG" --target "$TARGET" --title "$TAG" --notes "$TITLE (#$NUMBER)"
+                  else
+                      gh release create "$TAG" --target "$TARGET" --title "$TAG" --generate-notes
+                  fi
+
+    # A tag created with this workflow's token starts no other workflow: the split is
+    # called here instead.
+    split:
+        name: Split
+        needs: tag
+        uses: ./.github/workflows/split.yml
+        with:
+            tag: ${{ needs.tag.outputs.tag }}
+        secrets: inherit
