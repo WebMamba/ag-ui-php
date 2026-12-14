@@ -11,6 +11,10 @@ code is the bundle's job: an endpoint configuration registers the route and cont
 > Amended by [0007](0007-the-route-picks-the-agent.md): the adapter is now `AgUi`, one
 > service that runs whichever agent the route gives it; there is no endpoint configuration.
 
+> Amended by [0011](0011-the-translation-of-symfony-ai-updates-and-messages-is-public.md): the
+> translation of a run's updates is `UpdateTranslator`, public, so a runner that drives the
+> agent itself can use it without `AgUi`.
+
 ## Considered Options
 
 - **Decorate `AgentInterface`**: drop-in, but the return type cannot carry events, and
