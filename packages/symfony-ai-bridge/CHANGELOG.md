@@ -11,3 +11,6 @@ CHANGELOG
    including those a `ResumableTool` makes when it resumes
  * Add `Activity`, a tool result with a sentence for the model and content for the client
  * Add `RunContext`, agent context facts, and `ToolResultMapping` for extra events
+ * Add `UpdateTranslator`, which turns the updates of a Symfony AI run into AG-UI events, for a runner
+   that drives the agent itself
+ * Add `MessagesFactory::fromMessageBag()`, which turns a stored conversation into AG-UI messages

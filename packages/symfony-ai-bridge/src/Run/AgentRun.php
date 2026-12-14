@@ -14,33 +14,14 @@ use AgUi\Bridge\SymfonyAi\Interrupt\InterruptSigner;
 use AgUi\Bridge\SymfonyAi\Interrupt\ResumableToolLocator;
 use AgUi\Bridge\SymfonyAi\Mapping\ToolResultMapping;
 use AgUi\Bridge\SymfonyAi\Message\MessageBagFactory;
-use AgUi\Bridge\SymfonyAi\Message\ReasoningBlock;
-use AgUi\Bridge\SymfonyAi\Message\Transcript;
 use AgUi\Bridge\SymfonyAi\State\SharedState;
 use AgUi\Bridge\SymfonyAi\Toolbox\AgUiToolExecutor;
-use AgUi\Bridge\SymfonyAi\Toolbox\ExecutedTool;
 use AgUi\Bridge\SymfonyAi\Toolbox\Suspension;
-use AgUi\Event\ActivitySnapshotEvent;
 use AgUi\Event\Event;
 use AgUi\Event\MessagesSnapshotEvent;
-use AgUi\Event\ReasoningEncryptedValueEvent;
-use AgUi\Event\ReasoningEncryptedValueSubtype;
-use AgUi\Event\ReasoningEndEvent;
-use AgUi\Event\ReasoningMessageContentEvent;
-use AgUi\Event\ReasoningMessageEndEvent;
-use AgUi\Event\ReasoningMessageStartEvent;
-use AgUi\Event\ReasoningStartEvent;
 use AgUi\Event\RunFinishedEvent;
 use AgUi\Event\StateDeltaEvent;
 use AgUi\Event\StateSnapshotEvent;
-use AgUi\Event\TextMessageContentEvent;
-use AgUi\Event\TextMessageEndEvent;
-use AgUi\Event\TextMessageStartEvent;
-use AgUi\Event\ToolCallArgsEvent;
-use AgUi\Event\ToolCallEndEvent;
-use AgUi\Event\ToolCallResultEvent;
-use AgUi\Event\ToolCallStartEvent;
-use AgUi\Message\TextMessageRole;
 use AgUi\Patch\JsonPatch;
 use AgUi\Run\Interrupt as InterruptDescription;
 use AgUi\Run\RunAgentInput;
@@ -53,15 +34,7 @@ use Symfony\AI\Agent\Toolbox\ToolResult;
 use Symfony\AI\Agent\Toolbox\ToolResultConverter;
 use Symfony\AI\Platform\Message\Message;
 use Symfony\AI\Platform\Message\MessageBag;
-use Symfony\AI\Platform\Result\Stream\Delta\TextDelta;
-use Symfony\AI\Platform\Result\Stream\Delta\ThinkingComplete;
-use Symfony\AI\Platform\Result\Stream\Delta\ThinkingDelta;
-use Symfony\AI\Platform\Result\Stream\Delta\ThinkingSignature;
-use Symfony\AI\Platform\Result\Stream\Delta\ThinkingStart;
-use Symfony\AI\Platform\Result\Stream\Delta\ToolCallStart;
-use Symfony\AI\Platform\Result\Stream\Delta\ToolInputDelta;
 use Symfony\AI\Platform\Result\ToolCall;
-use Symfony\Component\Uid\Ulid;
 
 /**
  * One AG-UI run of one Symfony AI agent: the run agent input in, the run's event
@@ -131,19 +104,19 @@ final readonly class AgentRun
                 yield new StateSnapshotEvent($this->state->snapshot());
             }
 
-            $transcript = new Transcript($input->messages);
+            $translator = new UpdateTranslator($input->messages, $this->mappings, $this->converter);
             $bag = MessageBagFactory::messageBag($input->messages);
 
-            $bag = yield from $this->resume($input, $bag, $transcript);
+            $bag = yield from $this->resume($input, $bag, $translator);
 
             $open = array_diff_key(MessageBagFactory::openToolCalls($input->messages), $this->resumedIds($input));
             if ([] !== $open) {
                 throw new \RuntimeException(\sprintf('Tool call(s) %s still wait for an answer: answer or resume them before sending anything else.', implode(', ', array_keys($open))));
             }
 
-            $suspension = yield from $this->runAgent($bag, $transcript, ['stream' => true] + $options);
+            $suspension = yield from $this->runAgent($bag, $translator, ['stream' => true] + $options);
 
-            yield new MessagesSnapshotEvent($transcript->messages());
+            yield new MessagesSnapshotEvent($translator->messages());
 
             yield new RunFinishedEvent($input->threadId, $input->runId, outcome: match (true) {
                 null !== $suspension && [] !== $suspension->interrupts => new RunFinishedInterruptOutcome(array_map($this->describeInterrupt(...), $suspension->interrupts)),
@@ -163,14 +136,8 @@ final readonly class AgentRun
      *
      * @return \Generator<int, Event, mixed, Suspension|null>
      */
-    private function runAgent(MessageBag $bag, Transcript $transcript, array $options): \Generator
+    private function runAgent(MessageBag $bag, UpdateTranslator $translator, array $options): \Generator
     {
-        $assistantId = self::newId('msg');
-        $textOpen = false;
-        $reasoning = null;           // the reasoning message being streamed, if any
-        $lastReasoningId = null;
-        /** @var array<string, true> $started */
-        $started = [];
         $stateBefore = null;
 
         try {
@@ -186,94 +153,12 @@ final readonly class AgentRun
                         if (!$this->scope->instructionsApplied() && [] !== $this->scope->instructions()) {
                             throw new MisconfiguredAgentException(\sprintf('The agent "%s" ignored the run\'s instructions: declare it under "ai.agent" for the bundle to prepare it, or add %s::inputProcessor() to its input processors, after the system prompt one.', $this->agent->getName(), AgUi::class));
                         }
-                        if ($textOpen) {
-                            yield new TextMessageEndEvent($assistantId);
-                            $textOpen = false;
-                        }
-                        $assistantId = self::newId('msg');   // one AG-UI assistant message per model round
-                        break;
-
-                    case Progress::STAGE_DELTA:
-                        // Some providers never send ThinkingStart: the first delta opens the block.
-                        if (null === $reasoning && ($payload instanceof ThinkingStart || $payload instanceof ThinkingDelta)) {
-                            $reasoning = new ReasoningBlock(self::newId('reasoning'));
-                            yield new ReasoningStartEvent($reasoning->id);
-                            yield new ReasoningMessageStartEvent($reasoning->id);
-                        }
-
-                        if ($payload instanceof ThinkingStart) {
-                            // Opened above.
-                        } elseif ($payload instanceof ThinkingDelta) {
-                            if ('' !== $payload->getThinking()) {
-                                $reasoning->content .= $payload->getThinking();
-                                yield new ReasoningMessageContentEvent($reasoning->id, $payload->getThinking());
-                            }
-                        } elseif ($payload instanceof ThinkingComplete && null !== $reasoning) {
-                            yield from $this->closeReasoning($reasoning, $payload->getSignature(), $transcript);
-                            $lastReasoningId = $reasoning->id;
-                            $reasoning = null;
-                        } elseif ($payload instanceof ThinkingSignature) {
-                            // Some providers sign after the block, or sign a block they never streamed.
-                            if (null !== $reasoning) {
-                                yield from $this->closeReasoning($reasoning, $payload->getSignature(), $transcript);
-                                $lastReasoningId = $reasoning->id;
-                                $reasoning = null;
-                            } elseif (null !== $lastReasoningId) {
-                                $transcript->signReasoning($lastReasoningId, $payload->getSignature());
-                                yield new ReasoningEncryptedValueEvent(ReasoningEncryptedValueSubtype::Message, $lastReasoningId, $payload->getSignature());
-                            }
-                        } elseif ($payload instanceof TextDelta && '' !== $payload->getText()) {
-                            if (null !== $reasoning) {
-                                yield from $this->closeReasoning($reasoning, null, $transcript);
-                                $lastReasoningId = $reasoning->id;
-                                $reasoning = null;
-                            }
-                            if (!$textOpen) {
-                                yield new TextMessageStartEvent($assistantId, TextMessageRole::Assistant);
-                                $textOpen = true;
-                            }
-                            $transcript->appendText($assistantId, $payload->getText());
-                            yield new TextMessageContentEvent($assistantId, $payload->getText());
-                        } elseif ($payload instanceof ToolCallStart) {
-                            // The model stopped talking to the user and started talking to the tools.
-                            if ($textOpen) {
-                                yield new TextMessageEndEvent($assistantId);
-                                $textOpen = false;
-                            }
-                            $started[$payload->getId()] = true;
-                            yield new ToolCallStartEvent($payload->getId(), $payload->getName(), $assistantId);
-                        } elseif ($payload instanceof ToolInputDelta && isset($started[$payload->getId()])) {
-                            yield new ToolCallArgsEvent($payload->getId(), $payload->getPartialJson());
-                        }
                         break;
 
                     case Progress::STAGE_TOOL_CALL:
                         if (!$this->scope->executorUsed()) {
                             throw new MisconfiguredAgentException(\sprintf('The agent "%s" runs its tools with another executor, so its results and pauses never reach the client: declare it under "ai.agent" for the bundle to prepare it, or give it %s::toolExecutor() (an %s).', $this->agent->getName(), AgUi::class, AgUiToolExecutor::class));
                         }
-                        \assert($payload instanceof ToolCall);
-
-                        if ($textOpen) {
-                            yield new TextMessageEndEvent($assistantId);
-                            $textOpen = false;
-                        }
-                        if (!isset($started[$payload->getId()])) {
-                            // A provider that does not stream tool calls: announce it whole.
-                            $started[$payload->getId()] = true;
-                            yield new ToolCallStartEvent($payload->getId(), $payload->getName(), $assistantId);
-                            yield new ToolCallArgsEvent($payload->getId(), json_encode((object) $payload->getArguments(), \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_SLASHES | \JSON_UNESCAPED_UNICODE));
-                        }
-
-                        $transcript->addToolCall($assistantId, $payload);
-                        yield new ToolCallEndEvent($payload->getId());
-
-                        $stateBefore = $this->state?->snapshot();
-                        break;
-
-                    case AgUiToolExecutor::STAGE_TOOL_RESULT:
-                        \assert($payload instanceof ExecutedTool);
-                        yield from $this->toolResult($payload->result, $transcript, $payload->contextChanges);
-                        yield from $this->stateDelta($stateBefore);
                         break;
 
                     case AgUiToolExecutor::STAGE_SUSPEND:
@@ -289,20 +174,23 @@ final readonly class AgentRun
                                     ...$interrupt->activity->content,
                                     'interruptId' => $this->interruptId($interrupted->getToolCall()),
                                 ]);
-                                yield from $this->activity(self::activityId($interrupted->getToolCall()), $activity, $transcript);
+                                yield from $translator->activity(self::activityId($interrupted->getToolCall()), $activity);
                             }
                         }
 
                         return $payload;
                 }
+
+                yield from $translator->translate($update);
+
+                if (Progress::STAGE_TOOL_CALL === $update->getStage()) {
+                    $stateBefore = $this->state?->snapshot();
+                } elseif (AgUiToolExecutor::STAGE_TOOL_RESULT === $update->getStage()) {
+                    yield from $this->stateDelta($stateBefore);
+                }
             }
         } finally {
-            if (null !== $reasoning) {
-                yield from $this->closeReasoning($reasoning, null, $transcript);
-            }
-            if ($textOpen) {
-                yield new TextMessageEndEvent($assistantId);
-            }
+            yield from $translator->close();
         }
 
         return null;
@@ -314,7 +202,7 @@ final readonly class AgentRun
      *
      * @return \Generator<int, Event, mixed, MessageBag> the conversation, with the answers
      */
-    private function resume(RunAgentInput $input, MessageBag $bag, Transcript $transcript): \Generator
+    private function resume(RunAgentInput $input, MessageBag $bag, UpdateTranslator $translator): \Generator
     {
         if ([] === ($input->resume ?? [])) {
             return $bag;
@@ -344,46 +232,11 @@ final readonly class AgentRun
 
             // The call itself was announced in the previous run: only its result is new,
             // and what the resumed tool changed in the shared state.
-            yield from $this->toolResult($result, $transcript, $changes);
+            yield from $translator->toolResult($result, $changes);
             yield from $this->stateDelta($stateBefore);
         }
 
         return $bag;
-    }
-
-    /**
-     * The client-facing side of a tool result: its content is what the model read.
-     *
-     * @param list<string> $contextChanges the agent context the tool changed
-     *
-     * @return \Generator<int, Event>
-     */
-    private function toolResult(ToolResult $result, Transcript $transcript, array $contextChanges = []): \Generator
-    {
-        $toolCall = $result->getToolCall();
-        $content = (string) AgentContext::note($this->converter->convert($result), $contextChanges);
-        $messageId = self::newId('tool');
-
-        $transcript->addToolResult($messageId, $toolCall->getId(), $content);
-        yield new ToolCallResultEvent($messageId, $toolCall->getId(), $content, 'tool');
-
-        if ($result->getResult() instanceof Activity) {
-            yield from $this->activity(self::activityId($toolCall), $result->getResult(), $transcript);
-        }
-
-        foreach ($this->mappings as $mapping) {
-            foreach ($mapping->map($result) as $event) {
-                yield $event;
-            }
-        }
-    }
-
-    /** @return \Generator<int, Event> */
-    private function activity(string $messageId, Activity $activity, Transcript $transcript): \Generator
-    {
-        $transcript->addActivity($messageId, $activity->type, $activity->content);
-
-        yield new ActivitySnapshotEvent($messageId, $activity->type, $activity->content);
     }
 
     /** @return \Generator<int, Event> */
@@ -398,23 +251,6 @@ final readonly class AgentRun
         if ([] !== $delta) {
             yield new StateDeltaEvent($delta);
         }
-    }
-
-    /** @return \Generator<int, Event> */
-    private function closeReasoning(ReasoningBlock $reasoning, ?string $signature, Transcript $transcript): \Generator
-    {
-        $id = $reasoning->id;
-        $content = $reasoning->content;
-
-        yield new ReasoningMessageEndEvent($id);
-
-        $transcript->addReasoning($id, $content);
-        if (null !== $signature && '' !== $signature) {
-            $transcript->signReasoning($id, $signature);
-            yield new ReasoningEncryptedValueEvent(ReasoningEncryptedValueSubtype::Message, $id, $signature);
-        }
-
-        yield new ReasoningEndEvent($id);
     }
 
     /**
@@ -485,10 +321,5 @@ final readonly class AgentRun
     private static function activityId(ToolCall $toolCall): string
     {
         return 'act_'.$toolCall->getId();
-    }
-
-    private static function newId(string $prefix): string
-    {
-        return $prefix.'_'.(new Ulid())->toBase32();
     }
 }
